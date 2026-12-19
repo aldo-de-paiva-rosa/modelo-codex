@@ -1,0 +1,119 @@
+name: Codex loop ate resolver
+
+on:
+  workflow_dispatch:
+    inputs:
+      escopo:
+        description: "Entrega ou modulo unico (ex.: V0.49)"
+        required: true
+        type: string
+
+concurrency:
+  group: codex-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  corrigir:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      pull-requests: write
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Instalar dependencias automaticamente
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          elif [ -f package.json ]; then
+            npm install
+          fi
+          if [ -f requirements.txt ]; then
+            python3 -m pip install -r requirements.txt
+          elif [ -f pyproject.toml ]; then
+            python3 -m pip install -e .
+          fi
+
+      - name: Tentativa 1 (Codex)
+        continue-on-error: true
+        uses: openai/codex-action@v1
+        with:
+          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
+          sandbox: workspace-write
+          safety-strategy: drop-sudo
+          codex-args: '["--ephemeral"]'
+          prompt: |
+            Escopo unico: ${{ inputs.escopo }}.
+            Nao repita diagnostico ja conhecido e nao encerre sem editar arquivos e rodar testes.
+            Corrija ate os testes passarem.
+
+      - name: Validar codigo alterado e testes (1)
+        id: v1
+        continue-on-error: true
+        run: |
+          test -n "$(git status --porcelain)" || (echo "Nenhum arquivo alterado. Edite os arquivos agora." > /tmp/ultimo_erro.txt && exit 1)
+          if [ -f package.json ]; then
+            npm test 2>&1 | tee /tmp/ultimo_erro.txt
+          else
+            pytest 2>&1 | tee /tmp/ultimo_erro.txt
+          fi
+
+      - name: Tentativa 2 com log real do erro
+        if: steps.v1.outcome == 'failure'
+        continue-on-error: true
+        uses: openai/codex-action@v1
+        with:
+          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
+          sandbox: workspace-write
+          safety-strategy: drop-sudo
+          codex-args: '["--ephemeral"]'
+          prompt-file: /tmp/ultimo_erro.txt
+
+      - name: Validar novamente (2)
+        id: v2
+        if: steps.v1.outcome == 'failure'
+        continue-on-error: true
+        run: |
+          test -n "$(git status --porcelain)" || (echo "Ainda sem alteracao de codigo. Edite os arquivos agora." > /tmp/ultimo_erro.txt && exit 1)
+          if [ -f package.json ]; then
+            npm test 2>&1 | tee /tmp/ultimo_erro.txt
+          else
+            pytest 2>&1 | tee /tmp/ultimo_erro.txt
+          fi
+
+      - name: Tentativa 3 com log real do erro
+        if: steps.v2.outcome == 'failure'
+        continue-on-error: true
+        uses: openai/codex-action@v1
+        with:
+          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
+          sandbox: workspace-write
+          safety-strategy: drop-sudo
+          codex-args: '["--ephemeral"]'
+          prompt-file: /tmp/ultimo_erro.txt
+
+      - name: Trava final obrigatoria
+        run: |
+          test -n "$(git status --porcelain)"
+          if [ -f package.json ]; then
+            npm test
+          else
+            pytest
+          fi
+
+      - name: Abrir PR somente com tarefa resolvida
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ESCOPO: ${{ inputs.escopo }}
+        run: |
+          BRANCH="codex/fix-${GITHUB_RUN_ID}"
+          git checkout -b "$BRANCH"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "fix: ${ESCOPO}"
+          git push origin "$BRANCH"
+          gh pr create --title "fix: ${ESCOPO}" --body "Testes aprovados automaticamente apos execucao no GitHub Actions."
